@@ -6,6 +6,6 @@ def get_db_connection():
         user = "root",
         password = "",
         database = "employee_management",
-        port = "3307"
+        port = "3306"
     )
     return connection

@@ -10,6 +10,14 @@ from email.message import EmailMessage
 from dotenv import load_dotenv
 from itsdangerous import URLSafeTimedSerializer, SignatureExpired, BadSignature
 from flask import jsonify
+from flask_jwt_extended import (
+    JWTManager,
+    create_access_token,
+    jwt_required,
+    get_jwt_identity
+)
+from datetime import timedelta
+import re
 
 load_dotenv()
 
@@ -21,12 +29,72 @@ MAIL_DEFAULT_SENDER = os.getenv('MAIL_DEFAULT_SENDER')
 
 app = Flask(__name__) #This creates a Flask application instance.
 
+app.config['JWT_SECRET_KEY'] = os.getenv('JWT_SECRET_KEY')
+app.config['JWT_ACCESS_TOKEN_EXPIRES'] = timedelta(hours=1)
+
+jwt = JWTManager(app)
+
 UPLOAD_FOLDER = os.path.join('static', 'uploads')
 
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
 
 app.secret_key = os.getenv('SECRET_KEY')
 
+
+#wraps function tools
+
+def admin_api_required(fn):
+
+    @wraps(fn)
+    @jwt_required()
+    def wrapper(*args, **kwargs):
+
+        connection = None
+        cursor = None
+
+        try:
+            user_id = get_jwt_identity()
+
+            connection = get_db_connection()
+            cursor = connection.cursor(dictionary=True)
+
+            query = """
+                SELECT id, role, status
+                FROM users
+                WHERE id = %s
+            """
+
+            cursor.execute(query, (user_id,))
+            user = cursor.fetchone()
+
+            if not user:
+                return jsonify({
+                    "status": "error",
+                    "message": "User not found"
+                }), 401
+
+            if user['status'] != 'Active':
+                return jsonify({
+                    "status": "error",
+                    "message": "Your account is inactive"
+                }), 403
+
+            if user['role'] != 'admin':
+                return jsonify({
+                    "status": "error",
+                    "message": "Admin access required"
+                }), 403
+
+            return fn(*args, **kwargs)
+
+        finally:
+            if cursor:
+                cursor.close()
+
+            if connection:
+                connection.close()
+
+    return wrapper
 
 def login_required(function):
 
@@ -240,11 +308,6 @@ def login():
                       flash("Login successful!", "success")
 
                       return redirect(url_for('dashboard'))
-
-
-                
-
-                
             else:
                 flash("Invalid password", "danger")
                 return redirect(url_for('login'))
@@ -1289,27 +1352,75 @@ def delete_user(id):
 
 @app.route('/api/employees', methods=['GET'])
 def get_employees():
-
     connection = None
     cursor = None
 
     try:
+
+         # Get pagination parameters
+        page = request.args.get('page', 1, type=int)
+        per_page = request.args.get('per_page', 5, type=int)
+        search = request.args.get('search', '').strip()
+
+        # Validate pagination
+        if page < 1 or per_page < 1:
+            return jsonify({
+                "status": "error",
+                "message": "Page and per_page must be greater than 0"
+            }), 400
+
+        # Calculate offset
+        offset = (page - 1) * per_page
+
+                # Prepare search value
+        search_value = f"%{search}%"
+
         connection = get_db_connection()
         cursor = connection.cursor(dictionary=True)
 
-        query = """
-            SELECT id, first_name, email, department
+        # Get total employee count
+        count_query = """
+            SELECT COUNT(*) AS total
             FROM employees
-            ORDER BY id DESC
+            WHERE first_name LIKE %s
+            OR email LIKE %s
+            OR department LIKE %s
         """
 
-        cursor.execute(query)
+        cursor.execute(
+        count_query,
+        (search_value, search_value, search_value)
+        )
+
+        total_records = cursor.fetchone()['total']
+
+        query = """
+            SELECT id, first_name, email, department
+            FROM employees where first_name like %s
+            OR email LIKE %s
+            OR department LIKE %s
+            ORDER BY id DESC
+            LIMIT %s OFFSET %s
+        """
+        
+
+        cursor.execute(query, (search_value, search_value, search_value, per_page, offset))
 
         employees = cursor.fetchall()
 
+         # Calculate total pages
+        total_pages = (total_records + per_page - 1) // per_page
+
         return jsonify({
             "status": "success",
-            "employees": employees
+            "message":"employees data retrived",
+            "data": employees,
+            "pagination": {
+                "current_page": page,
+                "per_page": per_page,
+                "total_records": total_records,
+                "total_pages": total_pages
+            }
         }), 200
 
     except Exception as e:
@@ -1327,7 +1438,10 @@ def get_employees():
 
         if connection:
             connection.close()
-            
+
+
+#API GET EMP INFO
+
 @app.route('/api/employees/<int:id>', methods=['GET'])
 def get_employee(id):
      connection = None
@@ -1345,13 +1459,23 @@ def get_employee(id):
     
             cursor.execute(query, values)
     
-            employees = cursor.fetchone()
+            employee = cursor.fetchone()
         
+            if employee:
+                 return jsonify({
+                                        "status": "success",
+                                        "message": "Employee retrived succesfully",
+                                        "data":employee
+                                        
+                                    }), 200
+            else:
+                return jsonify({
+                     "status": "error",
+                     "message": "Employee not found",
+                      "data": None
+                }),404
 
-            return jsonify({
-                        "status": "success",
-                        "employees": employees
-                    }), 200
+           
             
      except Exception as e:
             
@@ -1370,8 +1494,11 @@ def get_employee(id):
                         connection.close()
 
 
+# API GET EMPLOYEES
 
-@app.route('/api/employees', methods=['POST'])
+@app.route('/api/createemployee', methods=['POST'])
+@jwt_required()
+@admin_api_required
 def create_employee():
 
     connection = None
@@ -1390,14 +1517,47 @@ def create_employee():
         email = data.get('email', '').strip()
         department = data.get('department', '').strip()
 
-        if not first_name or not email or not department:
+        if not first_name:
             return jsonify({
                 "status": "error",
-                "message": "All fields are required"
+                "message": "First Name is required"
             }), 400
+        if not email:
+            return jsonify({
+                "status":"error",
+                "message":"Email is required"
+            })
+
+        email_pattern = r'^[\w\.-]+@[\w\.-]+\.\w+$'
+
+        if not re.match(email_pattern, email):
+            return jsonify({
+                "status": "error",
+                "message": "Please enter a valid email address"
+            }), 400
+        
+        if not department:
+            return jsonify({
+                "status":"error",
+                "message":"Department is required"
+            })
+                    
 
         connection = get_db_connection()
         cursor = connection.cursor()
+
+        check_email = """
+                    SELECT * FROM employees where email = %s
+                """
+        values = (email,)
+        #cursor.execute(check_query, (email,))
+        cursor.execute(check_email,values)
+        email = cursor.fetchone()
+        if email:
+            return jsonify({
+                "status":"error",
+                "message":"Email already exists"
+            })
 
         query = """
             INSERT INTO employees (first_name, email, department)
@@ -1412,10 +1572,13 @@ def create_employee():
         employee_id = cursor.lastrowid
 
         return jsonify({
-            "status": "success",
-            "message": "Employee created successfully",
-            "employee_id": employee_id
-        }), 201
+        "status": "success",
+        "message": "Employee created successfully",
+        "data": {
+            "employee_id": employee_id,
+            "department": department
+        }
+    }), 201
 
     except Exception as e:
 
@@ -1436,12 +1599,215 @@ def create_employee():
         if connection:
             connection.close()
 
+#API UPDATE EMPLOYEE
 @app.route('/api/employeupdate/<int:id>', methods=['PUT'])
+@admin_api_required
 def update_employeeapi(id):
-    return jsonify({
-        "status": "success",
-        "message": "PUT API is working"
-    }), 200
+    connection = None
+    cursor = None
+    
+    try:
+            data = request.get_json()
+    
+            if not data:
+                return jsonify({
+                    "status": "error",
+                    "message": "JSON data is required"
+                }), 400
+    
+            first_name = data.get('first_name', '').strip()
+            last_name = data.get('last_name', '').strip()
+            email = data.get('email', '').strip()
+            department = data.get('department', '').strip()
+            designation = data.get('designation', '').strip()
+            salary = data.get('salary', '').strip()
+
+
+            connection = get_db_connection()
+            cursor = connection.cursor()
+
+             # Check employee exists
+            cursor.execute(
+                "SELECT id FROM employees WHERE id = %s",
+                (id,)
+            )
+
+            employee = cursor.fetchone()
+
+            if not employee:
+                return jsonify({
+                    "status":"error",
+                    "message":"emp id is not avilable"
+                }), 404
+
+            query = """
+            UPDATE employees SET first_name = %s, last_name = %s, email = %s, department = %s, designation = %s, salary = %s
+            where id = %s
+            """
+            values= (first_name, last_name, email, department, designation, salary, id)
+
+            cursor.execute(query, values)
+
+            connection.commit()
+
+            return jsonify({
+                "status" : "success",
+                "message" : "EMP details updated succesgully",
+                "data": {
+                    "employee_id": id
+                }
+            }), 200
+            
+    except Exception as e:
+        if connection:
+                connection.rollback()
+        
+                print("API Error:", e)
+        
+                return jsonify({
+                    "status": "error",
+                    "message": "Unable to create employee"
+                }), 500
+    finally:
+        if cursor:
+          cursor.close()
+        
+        if connection:
+           connection.close()
+
+# API LOGIN
+
+@app.route('/api/login', methods=['POST'])
+def api_login():
+
+    data = request.get_json()
+
+    if not data:
+        return jsonify({
+            "status": "error",
+            "message": "JSON data is required"
+        }), 400
+
+    email = data.get('email', '').strip()
+    password = data.get('password', '')
+
+    if not email or not password:
+        return jsonify({
+            "status": "error",
+            "message": "Email and password are required"
+        }), 400
+
+    connection = None
+    cursor = None
+
+    try:
+        connection = get_db_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        cursor.execute(
+            "SELECT id, name, email, password, role, is_verified, status FROM users WHERE email = %s",
+            (email,)
+        )
+
+        user = cursor.fetchone()
+
+        if not user or not check_password_hash(user['password'], password):
+            return jsonify({
+                "status": "error",
+                "message": "Invalid email or password"
+            }), 401
+
+        if not user['is_verified']:
+            return jsonify({
+                "status": "error",
+                "message": "Please verify your email"
+            }), 403
+
+        if user['status'] != 'Active':
+            return jsonify({
+                "status": "error",
+                "message": "Your account is inactive"
+            }), 403
+
+        access_token = create_access_token(
+            identity=str(user['id'])
+        )
+
+        return jsonify({
+            "status": "success",
+            "message": "Login successful",
+            "access_token": access_token,
+            "user": {
+                "id": user['id'],
+                "name": user['name'],
+                "email": user['email'],
+                "role": user['role']
+            }
+        }), 200
+
+    except Exception as e:
+        print("API Login Error:", e)
+
+        return jsonify({
+            "status": "error",
+            "message": "Unable to process login"
+        }), 500
+
+    finally:
+        if cursor:
+            cursor.close()
+
+        if connection:
+            connection.close()
+
+
+#API DELETE EMPLOYEE
+@app.route('/api/deleteemployee/<int:id>', methods = ['DELETE'])
+@admin_api_required
+def delete_emp(id):
+    connection = None
+    cursor = None
+
+    try:
+        if not id:
+            return jsonify({
+                "status":"error",
+                "message":"EMP ID is required"
+         } )
+        connection = get_db_connection()
+        cursor = connection.cursor()
+        query = "SELECT * FROM employees where id = %s"
+        cursor.execute(query, (id,))
+        employee = cursor.fetchone()
+        if not employee:
+            return jsonify({
+                "status":"error",
+                "message":"Employee not found"
+            }),404
+        # Delete employee
+        delete_query = "DELETE FROM employees WHERE id = %s"
+        cursor.execute(delete_query, (id,))
+        connection.commit()
+        return jsonify({
+            "status":"success",
+            "message":"EMP delted successfully"
+        }),200
+    except Exception as e:
+        if connection:
+            connection.rollback()
+            return jsonify({
+                "status":"error",
+                "message":str(e)
+            }),500
+    finally:
+        cursor.close()
+        connection.close()
+            
+                        
+       
+                        
+        
+
 
 
 if __name__ == '__main__':
