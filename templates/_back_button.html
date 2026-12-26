@@ -1,0 +1,5 @@
+{% macro back_button(destination, label='Back') -%}
+<a href="{{ destination }}" class="btn btn-outline-secondary mb-3" aria-label="{{ label }}">
+    <span aria-hidden="true">←</span> {{ label }}
+</a>
+{%- endmacro %}

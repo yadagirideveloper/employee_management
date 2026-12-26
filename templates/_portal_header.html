@@ -1,0 +1,15 @@
+{% macro portal_header() -%}
+<header class="portal-header">
+    <a class="portal-brand" href="{{ url_for('dashboard') if session.get('user_id') else url_for('login') }}">
+        <span class="portal-mark">EMS</span>
+        <span class="portal-brand-name">Employee Management System</span>
+    </a>
+    <div class="portal-header-meta">
+        <span class="portal-caption">Management Portal</span>
+        {% if session.get('user_id') %}
+        <span class="portal-user">{{ session.get('name', 'User') }}</span>
+        <a class="portal-logout" href="{{ url_for('logout') }}">Sign out</a>
+        {% endif %}
+    </div>
+</header>
+{%- endmacro %}
